@@ -151,7 +151,7 @@
   }
 
   function getQuestList() {
-    const all = [...(QuestsStore.quests?.values() ?? [])];
+    const all = allStoreQuests();
     return all
       .filter((quest) => {
         if (!quest?.userStatus?.enrolledAt || quest.userStatus?.completedAt) return false;
@@ -202,8 +202,22 @@
   }
 
   // Scan TUI: enrolled bukan syarat, auto-enroll di start().
+  function allStoreQuests() {
+    const out = new Map();
+    for (const q of (QuestsStore.quests?.values() ?? [])) out.set(String(q.id), q);
+    for (const key of ["previewQuests", "placementQuests", "sponsoredQuests", "questHomeQuests"]) {
+      const src = QuestsStore[key];
+      if (!src) continue;
+      const vals = src instanceof Map ? [...src.values()] : Array.isArray(src) ? src : Object.values(src ?? {});
+      for (const q of vals) {
+        if (q?.id && !out.has(String(q.id))) out.set(String(q.id), q);
+      }
+    }
+    return [...out.values()];
+  }
+
   function buildScan() {
-    const all = [...(QuestsStore.quests?.values() ?? [])];
+    const all = allStoreQuests();
     const items = [];
     for (const quest of all) {
       if (quest.userStatus?.completedAt) continue;
@@ -486,7 +500,7 @@
     return "skipped";
   }
 
-  // Achievement: heartbeat dulu, ditolak lanjut OAuth discordsays (grant baru dicabut sesudahnya).
+  // Achievement: heartbeat gagal lanjut OAuth discordsays.
   async function runAchievementBypass(quest, info) {
     const appId = String(info.applicationId || "");
     if (!/^\d+$/.test(appId)) {
@@ -621,7 +635,7 @@
     }
   }
 
-  // MAIN: scan dulu, user acc, start(ids) urut orb terbanyak.
+  // MAIN: scan, acc, start urut orb terbanyak.
   function initStateForRun() {
     state.running = true;
     state.stopped = false;
@@ -661,38 +675,38 @@
     }
   }
 
-  // Auto-claim habis completed; gagal claim tidak menggagalkan quest.
-  const REWARD_PLATFORM_PRIORITY = [4, 2, 1, 3, 0];
-  function resolveRewardPlatform(quest) {
-    const platforms = quest.config?.rewardsConfig?.platforms;
-    if (!Array.isArray(platforms) || platforms.length === 0) return 0;
-    if (platforms.length === 1) return platforms[0];
-    for (const p of REWARD_PLATFORM_PRIORITY) {
-      if (platforms.includes(p)) return p;
+  // Claim butuh body persis client asli; captcha dari server tidak bisa di-bypass pure API.
+  function sealedFor(questId) {
+    try {
+      const q = QuestsStore.getQuest?.(questId);
+      return q?.trafficMetadataSealed ?? q?.traffic_metadata_sealed ?? null;
+    } catch {
+      return null;
     }
-    return platforms[0];
   }
 
   async function claimReward(quest) {
     if (quest.userStatus?.claimedAt) return true;
     const questName = quest.config.messages?.questName ?? quest.id;
-    const platform = resolveRewardPlatform(quest);
+    const body = {
+      platform: 0,
+      location: 11,
+      is_targeted: false,
+      metadata_sealed: null,
+      traffic_metadata_sealed: sealedFor(quest.id),
+    };
     try {
-      const res = await apiWithRetry(
-        () => api.post({ url: `/quests/${quest.id}/claim-reward`, body: { platform, location: 1 } }),
-        "claim-reward"
-      );
-      const body = res?.body ?? {};
-      const errors = body.errors ?? res?.errors;
-      if (Array.isArray(errors) && errors.length > 0) {
-        warn(`Claim "${questName}" ada error: ${JSON.stringify(errors).slice(0, 300)}`);
+      const res = await api.post({ url: `/quests/${quest.id}/claim-reward`, body });
+      const payload = res?.body ?? {};
+      const claimedAt = payload.claimed_at ?? payload.claimedAt ?? payload.user_status?.claimed_at ?? payload.user_status?.claimedAt ?? null;
+      if (!claimedAt) {
+        if (payload.captcha_key || payload.captcha_sitekey) {
+          warn(`Claim "${questName}" kena captcha. Buka halaman Quests di Discord lalu klik Claim manual 1x, reward langsung masuk.`);
+        } else {
+          warn(`Claim "${questName}" belum terkonfirmasi (claimed_at kosong). Claim manual di halaman Quests.`);
+        }
         return false;
       }
-      if (body.captcha_key || res?.captcha_key) {
-        warn(`Claim "${questName}" kena captcha. Claim manual di Discord.`);
-        return false;
-      }
-      const claimedAt = body.claimed_at ?? body.claimedAt ?? new Date().toISOString();
       quest.userStatus = normalizeUserStatus({ ...(quest.userStatus ?? {}), claimed_at: claimedAt }, quest.userStatus);
       try {
         FluxDispatcher.dispatch({
@@ -700,14 +714,19 @@
           questId: quest.id,
           entitlements: {
             claimedAt,
-            items: Array.isArray(body.entitlements) ? body.entitlements : Array.isArray(body.items) ? body.items : [],
+            items: Array.isArray(payload.entitlements) ? payload.entitlements : Array.isArray(payload.items) ? payload.items : [],
             errors: [],
           },
         });
       } catch { /* dispatch gagal tidak masalah, claim di server sudah masuk */ }
-      log(`Claimed reward "${questName}" (platform: ${platform}).`);
+      log(`Claimed reward "${questName}".`);
       return true;
     } catch (e) {
+      const payload = e?.body ?? {};
+      if (e?.status === 400 && (payload.captcha_key || payload.captcha_sitekey)) {
+        warn(`Claim "${questName}" kena captcha. Buka halaman Quests di Discord lalu klik Claim manual 1x, reward langsung masuk.`);
+        return false;
+      }
       warn(`Claim "${questName}" gagal: ${e?.message ?? e}`);
       return false;
     }
@@ -735,7 +754,7 @@
       return;
     }
 
-    const allQuests = [...(QuestsStore.quests?.values() ?? [])];
+    const allQuests = allStoreQuests();
     const byQuestId = new Map(allQuests.map((q) => [String(q.id), q]));
     const quests = ordered.map((i) => byQuestId.get(String(i.id))).filter(Boolean);
 
@@ -820,7 +839,7 @@
     return true;
   };
 
-  // Inject via TUI cuma scan; paste manual langsung jalan. Arm flag di window.
+  // Via TUI cuma scan; paste manual langsung jalan.
   try { state.scan = buildScan(); } catch (e) { state.error = String(e?.message ?? e); }
   const _fromTui = window.__discordQuestAutoArm === true;
   if (_fromTui) {

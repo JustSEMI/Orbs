@@ -28,7 +28,7 @@ CONFIG = {
     "js_path": None,
 }
 
-# Path relatif ke folder script: portable buat user lain.
+# Path relatif ke folder script, biar portable.
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -60,7 +60,6 @@ def get_js_path() -> str:
     if cfg:
         cfg = str(cfg)
         return cfg if os.path.isabs(cfg) else os.path.join(HERE, cfg)
-    # discord_orbs.js kanonik; "Discord Orbs.js" lama tetap didukung.
     for name in ("discord_orbs.js", "Discord Orbs.js"):
         p = os.path.join(HERE, name)
         if os.path.exists(p):
@@ -138,7 +137,6 @@ def launch_discord_with_cdp(exe: str, port: int) -> subprocess.Popen:
     ]
     stdout = subprocess.DEVNULL
     stderr = subprocess.DEVNULL
-    # Args sebagai list (bukan shell): path exe dari %LOCALAPPDATA%, bukan input user.
     return subprocess.Popen(args, stdout=stdout, stderr=stderr, close_fds=True)
 
 
@@ -365,10 +363,57 @@ class PhoenixQuestApi:
         return me
 
     def list_quests(self):
+        # /quests/@me tidak selalu memuat sponsored quest baru (Werwulf cuma di Quest Home).
         _, data = self._call("GET", "/quests/@me")
+        quests = []
         if isinstance(data, dict):
-            return data.get("quests") or []
-        return data if isinstance(data, list) else []
+            quests = list(data.get("quests") or [])
+        elif isinstance(data, list):
+            quests = list(data)
+        seen = {str(q.get("id")) for q in quests if isinstance(q, dict)}
+        import uuid as _uuid
+
+        def _collect(o, out):
+            if isinstance(o, dict):
+                if o.get("id") and ("config" in o or "task_config_v2" in o or "messages" in o):
+                    out.append(o)
+                for v in o.values():
+                    _collect(v, out)
+            elif isinstance(o, list):
+                for v in o:
+                    _collect(v, out)
+
+        candidates = []
+        for p in (3, 1, 5):
+            hb = str(_uuid.uuid4()); ad = str(_uuid.uuid4())
+            try:
+                _, dec = self._call("GET", f"/quests/decision?placement={p}&client_heartbeat_session_id={hb}&client_ad_session_id={ad}")
+                _collect(dec, candidates)
+            except Exception:
+                pass
+            try:
+                hb = str(_uuid.uuid4()); ad = str(_uuid.uuid4())
+                _, dec2 = self._call("GET", f"/quests/get-decisions?placement={p}&num_decisions_requested=15&client_heartbeat_session_id={hb}&client_ad_session_id={ad}")
+                _collect(dec2, candidates)
+            except Exception:
+                pass
+        for dq in candidates:
+            qid = str(dq.get("id") or "")
+            if not qid or qid in seen:
+                continue
+            seen.add(qid)
+            if "config" in dq and isinstance(dq.get("config"), dict) and ("task_config_v2" in dq["config"] or "taskConfigV2" in dq["config"] or "messages" in dq["config"]):
+                quests.append(dq)
+                continue
+            try:
+                _, cfg = self._call("GET", f"/quests/{qid}")
+            except Exception:
+                continue
+            if isinstance(cfg, dict) and cfg.get("id"):
+                quests.append({"id": qid, "config": cfg,
+                               "user_status": dq.get("user_status") or dq.get("userStatus"),
+                               "traffic_metadata_sealed": dq.get("traffic_metadata_sealed")})
+        return quests
 
     @staticmethod
     def _tasks_of(cfg):
@@ -487,7 +532,7 @@ class PhoenixQuestApi:
 
     def ensure_enrolled(self, quest_id, stop_check, quest=None):
         body = {"location": 11, "is_targeted": False, "metadata_raw": None}
-        # traffic_metadata_sealed itu blob server, dikirim balik apa adanya (seperti client asli).
+        # Blob sealed server dikirim balik apa adanya, seperti client asli.
         if isinstance(quest, dict):
             for k in ("traffic_metadata_raw", "traffic_metadata_sealed"):
                 if quest.get(k) is not None:
@@ -496,30 +541,36 @@ class PhoenixQuestApi:
             lambda: self._call("POST", f"/quests/{quest_id}/enroll", body), "enroll", stop_check)
         return data or {}
 
+    # Claim butuh body persis client asli; captcha dari server tidak bisa di-bypass pure API.
     def claim_reward(self, quest_id, cfg, stop_check, quest=None):
-        rc = cfg.get("rewardsConfig") or cfg.get("rewards_config") or {}
-        platforms = rc.get("platforms") if isinstance(rc, dict) else None
-        platform = 0
-        if isinstance(platforms, list) and platforms:
-            platform = platforms[0]
-            for p in self.PLATFORM_PRIORITY:
-                if p in platforms:
-                    platform = p
-                    break
-        body = {"platform": platform, "location": 11, "is_targeted": False, "metadata_sealed": None}
-        if isinstance(quest, dict):
-            for k in ("traffic_metadata_raw", "traffic_metadata_sealed"):
-                if quest.get(k) is not None:
-                    body[k] = quest[k]
-        _, data = self._with_retry(
-            lambda: self._call("POST", f"/quests/{quest_id}/claim-reward", body),
-            "claim-reward", stop_check)
+        body = {"platform": 0, "location": 11, "is_targeted": False, "metadata_sealed": None}
+        if isinstance(quest, dict) and quest.get("traffic_metadata_sealed") is not None:
+            body["traffic_metadata_sealed"] = quest["traffic_metadata_sealed"]
+        try:
+            _, data = self._call("POST", f"/quests/{quest_id}/claim-reward", body)
+        except PhoenixApiError as e:
+            txt = str(e)
+            payload = {}
+            try:
+                payload = json.loads(txt[txt.index("{"):]) if "{" in txt else {}
+            except Exception:
+                payload = {}
+            if e.status == 400 and ("captcha_key" in payload or "captcha_sitekey" in payload):
+                clog("Claim kena captcha Discord. Buka halaman Quests di Discord lalu klik Claim manual 1x, reward langsung masuk.", "err")
+                return False
+            raise
         errors = (data or {}).get("errors") if isinstance(data, dict) else None
         if isinstance(errors, list) and errors:
             return False
-        if isinstance(data, dict) and data.get("captcha_key"):
+        if isinstance(data, dict) and (data.get("captcha_key") or data.get("captcha_sitekey")):
+            clog("Claim kena captcha Discord. Buka halaman Quests di Discord lalu klik Claim manual 1x, reward langsung masuk.", "err")
             return False
-        return True
+        claimed_at = None
+        if isinstance(data, dict):
+            us = data.get("user_status") or data
+            if isinstance(us, dict):
+                claimed_at = us.get("claimed_at") or us.get("claimedAt")
+        return bool(claimed_at)
 
     def watch_video(self, info, stop_check, on_progress):
         qid = info["id"]
@@ -710,7 +761,6 @@ class PhoenixQuestApi:
             cleanup()
 
     def achievement(self, info, channel_id, stop_check, on_progress):
-        # Heartbeat dulu, gagal lanjut bypass.
         ok = False
         if channel_id and info.get("applicationId"):
             key = f"call:{channel_id}:1"
@@ -749,7 +799,6 @@ class PhoenixQuestApi:
         return self.achievement_bypass(info, stop_check, on_progress)
 
     def vocal_channel_id(self, token_owner_id=None):
-        # DM privat / VOCAL pertama dari API.
         try:
             _, chans = self._call("GET", "/users/@me/channels")
             if isinstance(chans, list):
@@ -770,7 +819,6 @@ class PhoenixQuestApi:
                         continue
                     if isinstance(chs, list):
                         for c in chs:
-                            # 2 = GUILD_VOICE
                             if isinstance(c, dict) and c.get("type") == 2 and c.get("id"):
                                 return str(c["id"])
         except Exception:
@@ -782,7 +830,6 @@ class PhoenixQuestApi:
 def cdp_targets(port: int, host: str = "127.0.0.1"):
     url = f"http://{host}:{port}/json/list"
     data = http_get_json(url)
-    # Pilih target page yang URL-nya discord.com (bukan devtools:// dsb.)
     pages = [t for t in data if t.get("type") == "page"]
     for t in pages:
         u = (t.get("url") or "")
@@ -1148,6 +1195,37 @@ def _codex_line(text: str, kind: str = "info") -> None:
             print(f"│ {text}", flush=True)
 
 
+
+def _fmt_mmss(seconds: float) -> str:
+    s = max(0, int(seconds))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def _codex_progress(label: str, value: int, target: int, width: int = 30) -> None:
+    val = max(0, int(value))
+    tgt = max(0, int(target))
+    pct = min(100, int(val * 100 / tgt)) if tgt else 0
+    filled = int(width * pct / 100) if tgt else 0
+    remain = max(0, (tgt - val)) if tgt else 0
+    if _HAS_RICH:
+        from rich.text import Text as _T
+        bar = _T()
+        bar.append("│ ", style="#8E8E8E")
+        bar.append("█" * filled, style="#5865F2")
+        bar.append("░" * (width - filled), style="#8E8E8E")
+        bar.append(f" {pct:3d}%  ", style="white")
+        bar.append(f"{_fmt_mmss(val)}", style="white")
+        bar.append(f" / {_fmt_mmss(tgt)}", style="#8E8E8E")
+        bar.append(f"  ({remain}s lagi)", style="#8E8E8E")
+        _console.print(bar, end="\r")
+    else:
+        g = _ANSI_GREEN if _USE_ANSI else ""
+        d = _ANSI_GRAY if _USE_ANSI else ""
+        x = _ANSI_OFF if _USE_ANSI else ""
+        b = "█" * filled
+        e = "░" * (width - filled)
+        print(f"\r│ {g}{b}{d}{e}{x} {pct:3d}%  {val}/{tgt}  ({remain}s lagi)   ", end="", flush=True)
+
 def _codex_tree_end(text: str) -> None:
     if _HAS_RICH:
         from rich.text import Text as _T
@@ -1164,7 +1242,6 @@ def _codex_tree_end(text: str) -> None:
 
 
 def _codex_prompt(label: str) -> str:
-    # Prompt pakai input() biasa supaya ketik tetap di bawah tree.
     print(label, end="", flush=True)
     return input()
 
@@ -1296,7 +1373,6 @@ class ConsoleApp:
                 if 1 <= n <= len(items):
                     picked.append(str(items[n - 1].get("id")))
         if picked:
-            # urutan jalan tetap orb desc (items sudah urut), bukan urutan ketik
             order = {str(i.get("id")): k for k, i in enumerate(items)}
             picked.sort(key=lambda x: order.get(x, 999))
             return picked
@@ -1304,7 +1380,6 @@ class ConsoleApp:
         return []
 
     def keyboard_watcher(self):
-        # Windows console: msvcrt.kbhit/getwch, non-blocking polling di thread sendiri.
         while not self.stop_requested.is_set():
             if self._watcher_paused.is_set():
                 time.sleep(0.15)
@@ -1316,7 +1391,7 @@ class ConsoleApp:
                         self.request_stop()
                         return
                     if ch == "\r":
-                        # Enter = anggap stop juga (mencegah user bingung karena input() di main thread tidak jalan saat workflow)
+                        # Enter juga stop, input() workflow tidak jalan saat ini.
                         self.request_stop()
                         return
                     if ch == "\x03":  # Ctrl+C char
@@ -1329,7 +1404,6 @@ class ConsoleApp:
     def run(self):
         def sigint_handler(signum, frame):
             self.request_stop()
-            # raise agar main thread yang sedang input()/sleep keluar
             raise KeyboardInterrupt
 
         try:
@@ -1464,8 +1538,7 @@ class ConsoleApp:
                     continue
 
                 def on_progress(v, tgt, _n=qname):
-                    txt = f"[{tgt}] {v}/{tgt} ({int(v / tgt * 100) if tgt else 0}%)"
-                    print(f"\r {txt}   ", end="", flush=True)
+                    _codex_progress(_n, int(v), int(tgt or 0))
 
                 ok = False
                 try:
@@ -1612,7 +1685,7 @@ class ConsoleApp:
         self.cdp.eval_js(js_code, timeout=15)
         clog("JS diinject. Scan quest...", "status")
 
-        # Scan -> user acc -> start(ids). Jangan auto-start dari inject.
+        # Jangan auto-start dari inject.
         scan = None
         for _ in range(30):
             if self.stop_requested.is_set():
@@ -1635,14 +1708,13 @@ class ConsoleApp:
             return
 
         items = scan.get("items") or []
-        # JS sudah urut orb desc; sort ulang defensif di Python.
         items_sorted = sorted(
             items,
             key=lambda i: (-(int(i.get("orbs") or 0)), str(i.get("questName") or "")),
         )
         clog(f"Scan selesai: {len(items_sorted)} quest available (urut orb terbanyak dulu).", "status")
 
-        # Jeeda keyboard_watcher: matikan sebentar supaya Enter buat acc tidak ke-detect stop.
+        # Pause watcher supaya Enter acc tidak ke-detect stop.
         self._watcher_paused.set()
         time.sleep(0.3)
         try:
@@ -1710,11 +1782,7 @@ class ConsoleApp:
                     clog(f"Quest berjalan:{idx_txt} {cur.get('quest')} [{cur.get('task')}]{orb_txt}", "current")
                 val, tgt = cur.get("value"), cur.get("target")
                 if val is not None and tgt:
-                    pct = min(100, max(0, int(val / tgt * 100))) if tgt else 0
-                    bar_len = 30
-                    filled = int(bar_len * pct / 100)
-                    bar = "#" * filled + "-" * (bar_len - filled)
-                    print(f"\r│   [{bar}] {val}/{tgt} ({pct}%)   ", end="", flush=True)
+                    _codex_progress(cur.get("quest") or "", int(val), int(tgt))
             else:
                 if last_cur_key is not None:
                     last_cur_key = None
